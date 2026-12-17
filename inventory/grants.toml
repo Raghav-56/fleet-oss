@@ -1,0 +1,28 @@
+# Who may reach which account, on which host, by which route.
+
+[[grants]]
+identity = "alice"
+host = "server"
+account = "ubuntu"
+route = "tailscale-ssh"
+reason = "Admin"
+
+# A second way in, in case Tailscale is down.
+[[grants]]
+identity = "alice"
+host = "server"
+account = "ubuntu"
+route = "key-public"
+credential = "alice-laptop"
+reason = "Fallback when Tailscale is down"
+
+# An agent has its own key, limited to one source address and one command.
+[[grants]]
+identity = "backup-job"
+host = "laptop"
+account = "alice"
+route = "key-tailnet"
+credential = "backup-key"
+from = ["100.64.0.1"]
+command = "/usr/local/bin/send-backup"
+reason = "Nightly backup"

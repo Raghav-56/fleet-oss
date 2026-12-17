@@ -1,0 +1,10 @@
+# Who can be granted access: people, agents (anything that runs by itself), devices.
+
+[identities.alice]
+kind = "person"
+tailnet_login = "alice@github"
+
+[identities.backup-job]
+kind = "agent"
+runs_on = "server"
+notes = "Nightly backup"

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Block commits that stage anything resembling a private key.
+# Enable once per clone: git config core.hooksPath hooks
+for f in $(git diff --cached --name-only --diff-filter=ACM); do
+  if grep -qE 'PRIVATE[ ]KEY-----|PuTTY-User-Key[-]File' "$f" 2>/dev/null; then
+    echo "pre-commit: $f contains private key material; refusing." >&2
+    exit 1
+  fi
+done

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Runs in every repo made from the template.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - name: Check the inventory and look for private keys
+        run: cargo +stable run --locked -- check
+
+  # The CLI's own tests only run upstream. Change the repo name here if you
+  # maintain your own version of the CLI.
+  test:
+    if: github.repository == 'Raghav-56/fleet-oss'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --all-targets --locked -- -D warnings
+      - run: cargo +stable test --locked
+
+  msrv:
+    if: github.repository == 'Raghav-56/fleet-oss'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.94 --profile minimal
+      - run: cargo +1.94 check --all-targets --locked

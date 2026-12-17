@@ -1,0 +1,25 @@
+[package]
+name = "fleet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Inventory, SSH-config sync and access auditing for a handful of personal machines"
+license = "Apache-2.0"
+repository = "https://github.com/Raghav-56/fleet-oss"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+gethostname = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+tempfile = "3"
+toml = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+lto = true
+strip = true

@@ -1,0 +1,38 @@
+# Every machine. Fictional examples: replace them with your own.
+# Fields fleet doesn't know are allowed, and `fleet show` prints them.
+
+[hosts.server]
+owner = "tag:server"          # tailnet owner: a login or a tag
+os = "linux"
+ts_name = "server"
+ts_ip = "100.64.0.1"
+public_ip = "203.0.113.10"
+ssh_alias = "server"
+ssh_user = "ubuntu"
+ssh_port = 22
+accounts = ["ubuntu", "backup"]   # OS logins a grant may land in
+roles = ["vps"]
+workload = "heavy"            # light or heavy
+runbook = "server.md"         # under docs/machines/
+ssh_fragments = ["git"]       # which ssh/config.d files this host gets
+
+[hosts.laptop]
+owner = "alice@github"
+os = "linux"
+ts_name = "laptop"
+ts_ip = "100.64.0.2"
+ssh_alias = "laptop"
+ssh_user = "alice"
+ssh_port = 22
+accounts = ["alice"]
+roles = ["laptop"]
+workload = "light"
+ssh_fragments = ["home", "git"]
+
+# Listed for reference. `fleet status` skips the roles "shared" and "unmanaged"
+# unless you pass --all.
+[hosts.bobs-nas]
+owner = "bob@github"
+os = "linux"
+ts_ip = "100.64.0.3"
+roles = ["shared"]
