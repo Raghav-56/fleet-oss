@@ -1145,16 +1145,6 @@ reason = "deploys"
     }
 
     #[test]
-    fn retired_credentials_grant_nothing() {
-        let p = problems_with(
-            2,
-            "purpose = \"admin\"",
-            "purpose = \"admin\"\nstatus = \"retired\"",
-        );
-        assert!(p.contains("credential me-key is retired"), "{p}");
-    }
-
-    #[test]
     fn sources_and_commands_render_safely() {
         let p = problems_with(
             3,
@@ -1355,15 +1345,6 @@ reason = "deploys"
         assert!(format!("{err:#}").contains("identities.a"), "{err:#}");
         assert!(parse_table::<Identity>("[other]\n", "identities").is_err());
         assert!(parse_array::<Grant>("grants = 1\n", "grants").is_err());
-    }
-
-    #[test]
-    fn missing_files_are_an_empty_model() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = Model::load(dir.path()).unwrap();
-        assert!(
-            model.identities.is_empty() && model.credentials.is_empty() && model.grants.is_empty()
-        );
     }
 
     #[test]

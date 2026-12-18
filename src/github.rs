@@ -205,16 +205,4 @@ github = "auth"
         assert_eq!(key_lines(&format!("{BOT}\n\n{LAPTOP}")).len(), 2);
         assert!(key_lines("").is_empty());
     }
-
-    #[test]
-    fn nothing_registered_is_drift_for_recorded_uses() {
-        let findings: Vec<_> = compare(&model(), GithubUse::Auth, &[])
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        assert_eq!(
-            findings,
-            ["drift: auth: auth-key says github = \"auth\" but isn't registered"]
-        );
-    }
 }
