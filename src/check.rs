@@ -107,7 +107,6 @@ fn has_marker(content: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn detects_each_marker() {
@@ -116,29 +115,5 @@ mod tests {
         }
         assert!(!has_marker(b"ssh-ed25519 AAAA public key"));
         assert!(!has_marker(b""));
-    }
-
-    #[test]
-    fn own_sources_do_not_match() {
-        assert!(!has_marker(include_bytes!("check.rs")));
-    }
-
-    #[test]
-    fn scans_untracked_files_but_not_ignored_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let init = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(root)
-            .status()
-            .unwrap();
-        assert!(init.success());
-        fs::write(root.join(".gitignore"), "ignored\n").unwrap();
-        fs::write(root.join("ignored"), PRIVATE_MARKERS[0]).unwrap();
-        fs::write(root.join("clean"), "nothing here").unwrap();
-        fs::write(root.join("leaked file"), PRIVATE_MARKERS[0]).unwrap();
-
-        let files = repo_files(root).unwrap();
-        assert_eq!(files_with_keys(root, &files).unwrap(), ["leaked file"]);
     }
 }

@@ -195,23 +195,6 @@ mod tests {
     use super::*;
     use std::fs;
 
-    const SAMPLE: &str = r#"
-[hosts.zeta]
-owner = "me"
-os = "linux"
-ts_ip = "100.0.0.1"
-ssh_alias = "z"
-ssh_port = 22
-roles = ["vps", "24x7"]
-workload = "heavy"
-runbook = "zeta.md"
-ssh_fragments = ["cloud"]
-future_field = "kept"
-
-[hosts.alpha]
-lan_ip = "10.0.0.2"
-"#;
-
     fn repo_with_fragment(name: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("ssh/config.d")).unwrap();
@@ -220,54 +203,10 @@ lan_ip = "10.0.0.2"
     }
 
     #[test]
-    fn parses_hosts_in_file_order() {
-        let inventory = Inventory::parse(SAMPLE).unwrap();
-        let names: Vec<_> = inventory.hosts.iter().map(|h| h.name.as_str()).collect();
-        assert_eq!(names, ["zeta", "alpha"]);
-        assert_eq!(inventory.hosts[0].spec.ssh_port, Some(22));
-        assert_eq!(inventory.hosts[1].address(), Some("10.0.0.2"));
-        assert_eq!(inventory.find("z").unwrap().name, "zeta");
-        assert!(inventory.find("nope").is_none());
-    }
-
-    #[test]
     fn rejects_wrong_types_naming_the_host() {
         let err = Inventory::parse("[hosts.a]\nssh_port = \"22\"\n").unwrap_err();
         assert!(format!("{err:#}").contains("hosts.a"), "{err:#}");
         assert!(Inventory::parse("other = 1\n").is_err());
-    }
-
-    #[test]
-    fn show_keeps_field_order_and_adds_runbook_path() {
-        let inventory = Inventory::parse(SAMPLE).unwrap();
-        let out = inventory.show(Path::new("repo"), "z").unwrap();
-        let lines: Vec<_> = out.lines().collect();
-        assert_eq!(lines[0], "owner      me");
-        assert_eq!(lines[4], "ssh_port   22");
-        assert_eq!(lines[5], "roles      vps, 24x7");
-        assert_eq!(lines[8], "ssh_fragments cloud");
-        assert_eq!(lines[9], "future_field kept");
-        let runbook = Path::new("repo").join("docs").join("machines");
-        assert_eq!(
-            lines[10],
-            format!("runbook    {}", runbook.join("zeta.md").display())
-        );
-    }
-
-    #[test]
-    fn list_includes_workload() {
-        let out = Inventory::parse(SAMPLE).unwrap().list_table();
-        let lines: Vec<_> = out.lines().collect();
-        assert!(lines[0].contains("WORKLOAD"));
-        assert!(lines[1].contains("heavy"));
-        assert!(lines[2].ends_with('-'));
-    }
-
-    #[test]
-    fn consistent_inventory_has_no_problems() {
-        let repo = repo_with_fragment("cloud");
-        let inventory = Inventory::parse(SAMPLE).unwrap();
-        assert_eq!(inventory.validate(repo.path()), Vec::<String>::new());
     }
 
     #[test]

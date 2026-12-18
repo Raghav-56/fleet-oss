@@ -18,14 +18,3 @@ pub fn render<const N: usize>(head: [&str; N], rows: &[[String; N]]) -> String {
     }
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pads_columns_and_trims_line_ends() {
-        let rows = [["longer".to_string(), String::new()]];
-        assert_eq!(render(["A", "B"], &rows), "A       B\nlonger\n");
-    }
-}

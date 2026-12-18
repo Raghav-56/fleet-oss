@@ -451,12 +451,12 @@ fn check_finds_private_keys_in_tracked_and_untracked_files() {
     let fx = Fixture::new();
     fx.git_init();
     let marker = concat!("-----BEGIN OPENSSH PRIVATE ", "KEY-----\n");
-    write(&fx.repo.join("ssh/pubkeys/leak"), marker);
+    write(&fx.repo.join("ssh/pubkeys/leaked file"), marker);
     write(&fx.repo.join(".gitignore"), "ignored\n");
     write(&fx.repo.join("ignored"), marker);
     assert_eq!(
         fx.fleet_git(&fx.repo, &["check"]).fails(),
-        "Private key material found, do not commit:\n  ssh/pubkeys/leak\n"
+        "Private key material found, do not commit:\n  ssh/pubkeys/leaked file\n"
     );
 }
 

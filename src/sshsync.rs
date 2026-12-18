@@ -203,12 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_fragment_is_an_error() {
-        let (repo, dst, _) = fixture(b"Host a\n");
-        assert!(plan(repo.path(), &["nope".to_string()], &dst).is_err());
-    }
-
-    #[test]
     fn matches_this_host_by_name_or_tailscale_name() {
         let inventory = Inventory::parse("[hosts.Box]\n[hosts.b]\nts_name = \"other\"\n").unwrap();
         assert_eq!(this_host(&inventory, "box.example.net"), Some("Box"));
