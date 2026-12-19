@@ -11,6 +11,7 @@ mod plan;
 mod render;
 mod root;
 mod selfupdate;
+mod setup;
 mod sshsync;
 mod status;
 mod table;
@@ -41,6 +42,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Plan, apply or check pinned mise Components over SSH
+    #[command(subcommand)]
+    Setup(setup::Action),
     /// Table of hosts
     List,
     /// Tailscale state + TCP probe of each SSH port
@@ -118,7 +122,17 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    if let Command::Setup(action) = cli.command {
+        return match setup::run(action, cli.root) {
+            Ok(drift) => ExitCode::from(u8::from(drift)),
+            Err(err) => {
+                eprintln!("{err:#}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err:#}");
@@ -229,7 +243,7 @@ fn run(cli: Cli) -> Result<()> {
                 model::Model::load(&root)?.access_table(name.as_deref())?
             );
         }
-        Command::SelfUpdate => unreachable!("handled above"),
+        Command::SelfUpdate | Command::Setup(_) => unreachable!("handled above"),
     }
     Ok(())
 }

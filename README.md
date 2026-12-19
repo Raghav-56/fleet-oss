@@ -1,10 +1,11 @@
 # fleet
 
-A small command-line tool for people with a handful of personal machines. You keep a private Git repo that lists your machines, their SSH aliases, and who may log in where. `fleet` then does three things with it:
+A small command-line tool for people with a handful of personal machines. You keep a private Git repo that lists your machines, their SSH aliases, and who may log in where. Use `fleet` to manage the machines in that inventory.
 
 - It copies the right SSH config fragments to each machine.
 - It shows which machines are online and whether SSH answers.
 - It compares what you wrote down with what is really there: `authorized_keys`, the SSH keys on your GitHub account, and your Tailscale devices.
+- It can [set up tools and dotfiles](docs/setup.md) over SSH and report what changed.
 
 There is no server or daemon. `fleet` is one Rust binary that calls `git`, and `gh` and `tailscale` for the commands that need them.
 

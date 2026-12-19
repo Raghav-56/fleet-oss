@@ -926,3 +926,976 @@ fn expired_grants_and_retired_keys_grant_nothing() {
     let policy = fx.fleet(&["render", "--tailscale"]).ok().to_string();
     assert!(!policy.contains("\"users\""), "{policy}");
 }
+
+const SETUP_HOST: &str = r#"
+[hosts.alpha]
+os = "linux"
+ssh_alias = "al"
+accounts = ["ubuntu"]
+setup = { account = "ubuntu", profile = "trial", overlay = "alphaDev" }
+[hosts.unmanaged]
+os = "linux"
+"#;
+
+fn setup_pins(commit: &str) -> String {
+    format!("[loadout]\nurl = 'https://example.invalid/loadout'\ncommit = '{commit}'\n")
+}
+
+#[test]
+fn check_validates_setup_while_hosts_without_it_stay_optional() {
+    let fx = Fixture::with_inventory(SETUP_HOST);
+    fx.git_init();
+    let check = || fx.fleet_git(&fx.repo, &["check"]);
+    assert!(check().fails().contains("inventory/setup.toml"));
+    let path = fx.repo.join("inventory/setup.toml");
+    let sha = "a".repeat(40);
+    let valid = setup_pins(&sha);
+    for (bad, message) in [
+        (setup_pins(&"g".repeat(40)), "40 hex"),
+        (setup_pins("abc"), "40 hex"),
+        (format!("{valid}typo = true"), "unknown field"),
+        (
+            format!("{valid}[trial]\nhost='unknown'\ncommit='{sha}'"),
+            "unknown trial host",
+        ),
+        (
+            format!("{valid}[trial]\nhost='alpha'\ncommit='short'"),
+            "40 hex",
+        ),
+        (
+            format!("{valid}[trial]\nhost='alpha'\ncommit='{sha}'\nextra=1"),
+            "unknown field",
+        ),
+        (valid.replace("https:", "ssh:"), "HTTPS"),
+    ] {
+        write(&path, &bad);
+        let result = check();
+        assert!(result.fails().contains(message), "{result:?}");
+    }
+    write(&path, &valid);
+    check().ok();
+    for (bad, message) in [
+        (
+            SETUP_HOST.replace("account = \"ubuntu\"", "account = \"other\""),
+            "setup account",
+        ),
+        (SETUP_HOST.replace("trial", "../trial"), "profile"),
+        (SETUP_HOST.replace("alphaDev", "a\\\\b"), "overlay"),
+        (
+            SETUP_HOST.replace("overlay =", "typo = 1, overlay ="),
+            "unknown field",
+        ),
+    ] {
+        write(&fx.repo.join("inventory/hosts.toml"), &bad);
+        let result = check();
+        assert!(result.fails().contains(message), "{result:?}");
+    }
+}
+
+#[test]
+fn setup_rejects_bulk_trials_unmanaged_hosts_and_ambiguous_targets_before_transport() {
+    let fx = Fixture::with_inventory(SETUP_HOST);
+    let sha = "a".repeat(40);
+    write(
+        &fx.repo.join("inventory/setup.toml"),
+        &format!("{}[trial]\nhost='alpha'\ncommit='{sha}'", setup_pins(&sha)),
+    );
+    for mode in ["plan", "apply", "status"] {
+        let run = fx.fleet(&["setup", mode, "--all"]);
+        assert_eq!(run.code, 2);
+        assert!(run.stderr.contains("trial pin blocks --all"), "{run:?}");
+        assert_eq!(fx.fleet(&["setup", mode, "--all", "alpha"]).code, 2);
+        assert_eq!(fx.fleet(&["setup", mode]).code, 2);
+    }
+    assert!(
+        fx.fleet(&["setup", "status", "unmanaged"])
+            .stderr
+            .contains("has no setup")
+    );
+    assert_eq!(fx.fleet(&["setup", "status", "--record", "--all"]).code, 2);
+}
+
+#[cfg(unix)]
+mod setup {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    fn script(fx: &Fixture, name: &str, body: &str) {
+        let path = fx.empty_path.join(name);
+        write(&path, &format!("#!/bin/sh\nset -eu\n{body}\n"));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Only fixture executables are on PATH. Git reads the pins from local repositories,
+    // and the fake SSH launches the actual Host verb with no checkout or --root.
+    fn fixture(locked: bool) -> Fixture {
+        let fx = Fixture::with_inventory(SETUP_HOST);
+        let components = fx.home.join("components");
+        let loadout = fx.home.join("loadout");
+        write(
+            &components.join("starship/mise.starship.toml"),
+            "[bootstrap.packages]\n'apt:foo'='latest'\n[bootstrap.settings.git]\npull.ff='only'\n",
+        );
+        write(
+            &components.join("starship/sub/file with spaces"),
+            "reviewed",
+        );
+        write(&components.join("other/mise.other.toml"), "");
+        write(&components.join("starship/bin/tool"), "#!/bin/sh\n");
+        fs::set_permissions(
+            components.join("starship/bin/tool"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        git(&components, &["init", "-q"]);
+        commit_all(&components, "components");
+        let pin = git(&components, &["rev-parse", "HEAD"]);
+        write(
+            &components.join("starship/sub/file with spaces"),
+            "unreviewed",
+        );
+        commit_all(&components, "later changes");
+
+        write(
+            &loadout.join("loadout.toml"),
+            &format!(
+                r#"[mise]
+version = "2026.12.10"
+[repos.dotfiles]
+url = "https://example.invalid/components"
+commit = "{}"
+[components]
+starship = "dotfiles"
+other = "dotfiles"
+"#,
+                pin.trim()
+            ),
+        );
+        write(
+            &loadout.join("miserc.toml"),
+            "[env_sets]\ntrial=['starship']\nfull=['other']\n",
+        );
+        write(
+            &loadout.join("hosts/alphaDev/mise.host-alphaDev.toml"),
+            "# empty",
+        );
+        write(&loadout.join("hosts/alphaDev/host.bash"), "overlay");
+        write(&loadout.join("hosts/other/secret"), "unselected");
+        write(
+            &loadout.join("locks/trial-windows-x64/mise.starship.lock"),
+            "wrong platform",
+        );
+        if locked {
+            write(
+                &loadout.join("locks/trial-linux-x64/mise.host-alphaDev.lock"),
+                "overlay lock",
+            );
+            write(
+                &loadout.join("locks/trial-linux-x64/mise.other.lock"),
+                "ignored",
+            );
+            write(
+                &loadout.join("locks/trial-linux-x64/mise.starship.lock"),
+                "locked",
+            );
+        }
+        git(&loadout, &["init", "-q"]);
+        commit_all(&loadout, "trial");
+        pin_loadout(&fx);
+        let git_path = Command::new("/bin/sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let git_path = std::str::from_utf8(&git_path.stdout).unwrap().trim();
+        script(
+            &fx,
+            "git",
+            &format!(
+                r#"
+[ "$GIT_ALLOW_PROTOCOL" = https ]
+export GIT_ALLOW_PROTOCOL=file
+exec "{git_path}" -c "url.file://$HOME/.insteadOf=https://example.invalid/" "$@"
+"#
+            ),
+        );
+        fs::create_dir_all(fx.home.join(".local/bin")).unwrap();
+        symlink(
+            env!("CARGO_BIN_EXE_fleet"),
+            fx.home.join(".local/bin/fleet"),
+        )
+        .unwrap();
+        script(
+            &fx,
+            "ssh",
+            r#"
+echo "$*" >> "$HOME/ssh.log"
+[ "$1 $2 $3 $4 $5 $6 $7 $8" = "-T -oBatchMode=yes -oForwardAgent=no -oIdentitiesOnly=yes -l ubuntu -- al" ]
+cd "$HOME"
+case "$9" in
+  *host-platform) echo linux-x64 ;;
+  *host-run*) exec /bin/sh -c "$9" ;;
+  *) exit 255 ;;
+esac
+"#,
+        );
+        script(
+            &fx,
+            "mise",
+            r#"
+[ "$PWD" = "$MISE_CONFIG_DIR" ]
+[ "$PWD" = "$MISE_CEILING_PATHS" ]
+[ -z "${MISE_ENV-}" ]
+echo "$*" >> "$HOME/mise.log"
+case "$*" in
+  --version) echo "${VERSION-2026.12.10} linux-x64" ;;
+  'config --json')
+    printf '[{"path":"%s/conf.d/starship/mise.starship.toml"},{"path":"%s/conf.d/host-alphaDev/mise.host-alphaDev.toml"}%s]\n' "$PWD" "$PWD" "${EXTRA-}" ;;
+  'bootstrap --dry-run')
+    case "${TAMPER-}" in
+      link) /bin/ln -s "$HOME" "$PWD/bad" ;;
+      file) echo 'changed' > "$PWD/miserc.toml" ;;
+    esac ;;
+  'install'|'install --locked') exit "${INSTALL_EXIT-0}" ;;
+  'dot apply --yes')
+    [ "${DOT_EXIT-0}" = 0 ] || exit "$DOT_EXIT"
+    # mise rewrites its own locks; anything else in the config dir is not its to add.
+    case "${TOUCH-}" in
+      lock) echo rewritten > "$PWD/mise.starship.lock"; echo new > "$PWD/mise.host-alphaDev.lock" ;;
+      stray) echo state > "$PWD/.mise-state" ;;
+    esac
+    # Like symlink-each: a link outside the mise directory into the live tree.
+    if [ -n "${LINK-}" ]; then
+        /bin/mkdir -p "$HOME/.config/shell"
+        /bin/ln -sfn "$PWD/conf.d/starship/sub/file with spaces" "$HOME/.config/shell/each"
+    fi ;;
+  'lock --global --check --platform '*|'bootstrap packages apply'|'bootstrap repos apply'|'bootstrap settings apply git'|'bootstrap status --missing') ;;
+  'bootstrap status --missing --json') echo "${BOOTSTRAP-{\}}" ; exit "${MISSING-0}" ;;
+  'bootstrap settings status --missing --json')
+    if [ -n "${SETTINGS-}" ]; then
+        echo "$SETTINGS"
+        exit 1
+    fi
+    echo '[{"plugin":"git","key":"pull.ff","state":"set","current":"only","value":"only"}]' ;;
+  'ls --json') echo '{"node":[{"version":"22.1.0","install_path":"/tools/node","installed":true,"unused":"private"}]}' ;;
+  *) echo "unexpected: $*" >&2; exit 3 ;;
+esac
+"#,
+        );
+        fx
+    }
+
+    fn pin_loadout(fx: &Fixture) {
+        let sha = git(&fx.home.join("loadout"), &["rev-parse", "HEAD"]);
+        write(
+            &fx.repo.join("inventory/setup.toml"),
+            &setup_pins(sha.trim()),
+        );
+    }
+
+    fn run(fx: &Fixture, args: &[&str], vars: &[(&str, &str)]) -> Run {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleet"));
+        fx.isolate(&mut cmd, true);
+        cmd.current_dir(&fx.repo)
+            .arg("setup")
+            .args(args)
+            .env_remove("XDG_CACHE_HOME")
+            .env("MISE_ENV", "poison");
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
+        Run::from(cmd.output().unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bootstrap_previews_then_fails_closed_on_bad_assets_and_existing_files() {
+        let fx = fixture(false);
+        let bin = fx.home.join(".local/bin");
+        fs::remove_file(bin.join("fleet")).unwrap();
+        script(
+            &fx,
+            "ssh",
+            r#"
+case "$9" in
+  "id -un && uname -sm") printf '%s\n' "${ACCOUNT-ubuntu}"; /bin/uname -sm ;;
+  *) export PATH="$PATH:/usr/bin:/bin"; exec /bin/sh -c "$9" ;;
+esac"#,
+        );
+        script(
+            &fx,
+            "curl",
+            r#"
+while [ "$1" != -o ]; do shift; done
+echo corrupt > "$2"
+"#,
+        );
+        let path = fx.home.join("test-binary");
+        write(
+            &path,
+            "#!/bin/sh\necho linux-$(case $(uname -m) in aarch64) echo arm64;; *) echo x64;; esac)\n",
+        );
+        let args = [
+            "bootstrap",
+            "al",
+            "--host-binary",
+            path.to_str().unwrap(),
+            "--apply",
+        ];
+        let preview = run(&fx, &args[..4], &[]);
+        assert!(preview.ok().contains("fleet: missing"));
+        assert!(!bin.join("fleet").exists());
+        let wrong = run(&fx, &args, &[("ACCOUNT", "other")]);
+        assert_eq!(wrong.code, 2);
+        assert!(wrong.stderr.contains("unexpected remote account"));
+        let bad = run(&fx, &args, &[]);
+        assert_eq!(bad.code, 2);
+        assert!(bad.stderr.contains("mise checksum mismatch"), "{bad:?}");
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 0);
+        write(&bin.join("fleet"), "user-owned");
+        let conflict = run(&fx, &args, &[]);
+        assert_eq!(conflict.code, 2);
+        assert!(conflict.stderr.contains("left untouched"));
+        assert_eq!(fs::read_to_string(bin.join("fleet")).unwrap(), "user-owned");
+        symlink(&path, bin.join("mise")).unwrap();
+        fs::remove_file(bin.join("fleet")).unwrap();
+        assert!(run(&fx, &args, &[]).stderr.contains("refusing linked"));
+    }
+
+    #[test]
+    fn concurrent_plans_share_the_source_cache() {
+        let fx = fixture(false);
+        let children: Vec<_> = (0..6)
+            .map(|_| {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_fleet"));
+                fx.isolate(&mut cmd, true);
+                cmd.current_dir(&fx.repo)
+                    .args(["setup", "plan", "alpha"])
+                    .env_remove("XDG_CACHE_HOME")
+                    .env("MISE_ENV", "poison")
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for child in children {
+            Run::from(child.wait_with_output().unwrap()).ok();
+        }
+    }
+
+    #[test]
+    fn nested_module_lock_is_deployed_beside_the_module_and_at_the_mise_root() {
+        let fx = fixture(false);
+        let loadout = fx.home.join("loadout");
+        let locks = loadout.join("locks/trial-linux-x64");
+        write(&locks.join("starship/mise.starship.lock"), "pinned");
+        commit_all(&loadout, "module locks");
+        pin_loadout(&fx);
+        run(&fx, &["apply", "alpha", "--yes"], &[]).ok();
+        let live = fx.home.join(".config/mise");
+        for path in ["mise.starship.lock", "conf.d/starship/mise.starship.lock"] {
+            assert_eq!(fs::read_to_string(live.join(path)).unwrap(), "pinned");
+        }
+        run(&fx, &["status", "alpha"], &[]).ok();
+        write(&live.join("conf.d/starship/mise.starship.lock"), "changed");
+        assert_eq!(run(&fx, &["status", "alpha"], &[]).code, 1);
+        write(&locks.join("mise.starship.lock"), "other");
+        commit_all(&loadout, "conflicting lock");
+        pin_loadout(&fx);
+        assert!(
+            run(&fx, &["plan", "alpha"], &[])
+                .stderr
+                .contains("duplicate lock")
+        );
+        write(&locks.join("abc/mise.xyz.lock"), "wrong module");
+        commit_all(&loadout, "bad path");
+        pin_loadout(&fx);
+        assert!(
+            run(&fx, &["plan", "alpha"], &[])
+                .stderr
+                .contains("unexpected lock path")
+        );
+    }
+
+    #[test]
+    fn pinned_tree_apply_order_and_recovery() {
+        let fx = fixture(true);
+        let live = fx.home.join(".config/mise");
+        write(&live.join("old"), "initial");
+        run(&fx, &["plan", "--all"], &[]).ok();
+        assert!(live.join("old").exists());
+        assert!(run(&fx, &["apply", "alpha"], &[]).stderr.contains("--yes"));
+        fs::remove_file(fx.home.join("mise.log")).unwrap();
+        let args = &["apply", "--yes", "alpha"];
+        run(&fx, args, &[]).ok();
+        assert_eq!(
+            fs::read_to_string(fx.home.join("mise.log")).unwrap(),
+            format!(
+                "--version\nconfig --json\nlock --global --check --platform {}\nbootstrap --dry-run\nbootstrap packages apply\ninstall --locked\n--version\nconfig --json\nbootstrap repos apply\ndot apply --yes\nbootstrap settings apply git\nbootstrap status --missing\n",
+                fx.fleet(&["setup", "host-platform"]).ok().trim()
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(live.join("mise.starship.lock")).unwrap(),
+            "locked"
+        );
+        assert_eq!(
+            fs::read_to_string(live.join("conf.d/starship/sub/file with spaces")).unwrap(),
+            "reviewed"
+        );
+        assert_eq!(
+            fs::read_to_string(live.join("conf.d/host-alphaDev/host.bash")).unwrap(),
+            "overlay"
+        );
+        assert_eq!(live.join("conf.d").read_dir().unwrap().count(), 2);
+        let parse = |name| {
+            toml::from_str::<toml::Table>(&fs::read_to_string(live.join(name)).unwrap()).unwrap()
+        };
+        assert_eq!(
+            parse("miserc.toml")["env_sets"].as_table().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            parse("miserc.toml")["env_sets"]["trial"][0].as_str(),
+            Some("starship")
+        );
+        assert_eq!(
+            parse("miserc.local.toml")["env"].as_array().unwrap(),
+            &["trial".into(), "host-alphaDev".into()] as &[toml::Value]
+        );
+        assert_eq!(
+            fs::read_to_string(live.join("mise.host-alphaDev.lock")).unwrap(),
+            "overlay lock"
+        );
+        assert!(!live.join("mise.lock").exists());
+        assert!(!live.join("old").exists());
+        assert!(
+            fx.home.join(".config").read_dir().unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .join("old")
+                .is_file())
+        );
+        assert!(!fx.home.join(".config/fleet-setup.unfinished").exists());
+        let record = fx.home.join(".config/fleet-setup.json");
+        let before = fs::read(&record).unwrap();
+        assert!(run(&fx, args, &[]).ok().contains("No drift"));
+        assert_eq!(fs::read(record).unwrap(), before);
+        write(&live.join("old"), "keep");
+        // A failure before the swap changes nothing and leaves no marker.
+        assert_eq!(run(&fx, args, &[("INSTALL_EXIT", "4")]).code, 2);
+        assert_eq!(fs::read_to_string(live.join("old")).unwrap(), "keep");
+        assert!(!fx.home.join(".config/fleet-setup.unfinished").exists());
+        assert_eq!(names(&fx.home.join(".config"), ".fleet-").len(), 0);
+        run(&fx, args, &[]).ok();
+    }
+
+    fn names(dir: &std::path::Path, prefix: &str) -> Vec<std::path::PathBuf> {
+        let mut found: Vec<_> = dir
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(prefix))
+            .collect();
+        found.sort();
+        found
+    }
+
+    const MARKER: &str = ".config/fleet-setup.unfinished";
+
+    #[test]
+    fn mise_failure_after_the_swap_restores_the_old_tree() {
+        let fx = fixture(false);
+        let args = &["apply", "--yes", "alpha"];
+        let config = fx.home.join(".config");
+        let live = config.join("mise");
+        write(&live.join("old"), "initial");
+        write(&live.join("deep/er/file"), "nested");
+        fs::set_permissions(live.join("deep"), fs::Permissions::from_mode(0o700)).unwrap();
+        let failed = run(&fx, args, &[("DOT_EXIT", "1")]);
+        assert_eq!(failed.code, 2, "{failed:?}");
+        assert!(failed.stderr.contains("rolled back"), "{failed:?}");
+        assert_eq!(fs::read_to_string(live.join("old")).unwrap(), "initial");
+        assert_eq!(
+            fs::read_to_string(live.join("deep/er/file")).unwrap(),
+            "nested"
+        );
+        assert_eq!(
+            live.join("deep").metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!fx.home.join(MARKER).exists());
+        assert!(!config.join("fleet-setup.json").exists());
+        let kept = names(&config, "mise.failed-");
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].join("conf.d/starship").is_dir());
+        assert!(names(&config, "mise.backup-").is_empty());
+        // The next apply works and keeps the old tree as the backup.
+        run(&fx, args, &[]).ok();
+        let backups = names(&config, "mise.backup-");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            fs::read_to_string(backups[0].join("old")).unwrap(),
+            "initial"
+        );
+    }
+
+    #[test]
+    fn mise_failure_after_the_swap_without_a_previous_tree_leaves_no_live_tree() {
+        let fx = fixture(false);
+        let failed = run(&fx, &["apply", "--yes", "alpha"], &[("DOT_EXIT", "1")]);
+        assert_eq!(failed.code, 2, "{failed:?}");
+        let config = fx.home.join(".config");
+        assert!(!config.join("mise").exists());
+        assert!(!fx.home.join(MARKER).exists());
+        assert_eq!(names(&config, "mise.failed-").len(), 1);
+    }
+
+    #[test]
+    fn a_symlinked_live_dir_is_refused_before_any_marker_or_change() {
+        let fx = fixture(false);
+        let config = fx.home.join(".config");
+        let target = fx.home.join("dotfiles-mise");
+        write(&target.join("mine"), "kept");
+        fs::create_dir_all(&config).unwrap();
+        symlink(&target, config.join("mise")).unwrap();
+        for args in [&["plan", "alpha"][..], &["apply", "--yes", "alpha"][..]] {
+            let result = run(&fx, args, &[]);
+            assert_eq!(result.code, 2, "{result:?}");
+            assert!(result.stderr.contains("is a link"), "{result:?}");
+        }
+        assert!(!fx.home.join(MARKER).exists());
+        assert_eq!(fs::read_link(config.join("mise")).unwrap(), target);
+        assert_eq!(fs::read_to_string(target.join("mine")).unwrap(), "kept");
+        assert!(!fx.home.join("mise.log").exists());
+        assert!(names(&config, ".fleet-").is_empty());
+        assert!(names(&config, "mise").len() == 1);
+    }
+
+    #[test]
+    fn an_unfinished_marker_blocks_plan_and_apply_before_any_work() {
+        let fx = fixture(false);
+        write(
+            &fx.home.join(MARKER),
+            "release profile\nold tree /somewhere\n",
+        );
+        for args in [&["plan", "alpha"][..], &["apply", "--yes", "alpha"][..]] {
+            let result = run(&fx, args, &[]);
+            assert_eq!(result.code, 2, "{result:?}");
+            assert!(result.stderr.contains("unfinished apply"), "{result:?}");
+            assert!(result.stderr.contains("/somewhere"), "{result:?}");
+        }
+        // Without --yes the controller plans first, so the prompt is never reached.
+        let asked = run(&fx, &["apply", "alpha"], &[]);
+        assert_ne!(asked.code, 0);
+        assert!(!fx.home.join("mise.log").exists());
+        assert!(!fx.home.join(".config/mise").exists());
+        assert_eq!(run(&fx, &["status", "alpha"], &[]).code, 1);
+    }
+
+    #[test]
+    fn exec_bits_are_applied_and_a_chmod_is_drift() {
+        let fx = fixture(false);
+        run(&fx, &["apply", "--yes", "alpha"], &[]).ok();
+        let tool = fx.home.join(".config/mise/conf.d/starship/bin/tool");
+        let plain = fx
+            .home
+            .join(".config/mise/conf.d/starship/sub/file with spaces");
+        let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&tool), 0o755);
+        run(&fx, &["status", "alpha"], &[]).ok();
+        for (path, wrong) in [(&tool, 0o644), (&plain, 0o755)] {
+            let right = mode(path);
+            fs::set_permissions(path, fs::Permissions::from_mode(wrong)).unwrap();
+            assert_eq!(run(&fx, &["status", "alpha"], &[]).code, 1);
+            fs::set_permissions(path, fs::Permissions::from_mode(right)).unwrap();
+        }
+        run(&fx, &["status", "alpha"], &[]).ok();
+    }
+
+    #[test]
+    fn locks_that_mise_rewrites_are_tolerated_but_stray_files_are_not() {
+        let fx = fixture(true);
+        let args = &["apply", "--yes", "alpha"];
+        let config = fx.home.join(".config");
+        run(&fx, args, &[("TOUCH", "lock")]).ok();
+        assert_eq!(
+            fs::read_to_string(config.join("mise/mise.starship.lock"))
+                .unwrap()
+                .trim(),
+            "rewritten"
+        );
+        // Rewritten locks are not drift.
+        run(&fx, &["status", "alpha"], &[]).ok();
+        // A stray file is: the apply rolls back and the old tree returns.
+        write(&config.join("mise/old"), "keep");
+        let stray = run(&fx, args, &[("TOUCH", "stray")]);
+        assert_eq!(stray.code, 2, "{stray:?}");
+        assert!(stray.stderr.contains("unexpected file"), "{stray:?}");
+        assert_eq!(fs::read_to_string(config.join("mise/old")).unwrap(), "keep");
+        assert!(!fx.home.join(MARKER).exists());
+        // A missing lock the bundle lists is drift.
+        fs::remove_file(config.join("mise/mise.starship.lock")).unwrap();
+        assert_eq!(run(&fx, &["status", "alpha"], &[]).code, 1);
+    }
+
+    #[test]
+    fn only_the_newest_three_backups_are_kept() {
+        let fx = fixture(false);
+        let config = fx.home.join(".config");
+        let args = &["apply", "--yes", "alpha"];
+        write(
+            &config.join("mise.backup-legacyA1/file"),
+            "from an old version",
+        );
+        for n in 0..5 {
+            write(&config.join("mise/extra"), &n.to_string());
+            run(&fx, args, &[]).ok();
+            // Names carry seconds, so make each backup distinct.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+        }
+        let backups = names(&config, "mise.backup-2");
+        assert_eq!(backups.len(), 3, "{backups:?}");
+        let newest = fs::read_to_string(backups[2].join("extra")).unwrap();
+        assert_eq!(newest, "4");
+        assert!(config.join("mise.backup-legacyA1/file").exists());
+    }
+
+    #[test]
+    fn windows_reserved_names_and_trailing_dots_are_rejected_in_staged_paths() {
+        for bad in [
+            "CON.txt",
+            "aux",
+            "Nul.toml",
+            "com1",
+            "dir/LPT9.log",
+            "trail.",
+        ] {
+            let fx = fixture(false);
+            let loadout = fx.home.join("loadout");
+            write(&loadout.join("hosts/alphaDev").join(bad), "x");
+            commit_all(&loadout, "bad name");
+            pin_loadout(&fx);
+            let result = run(&fx, &["plan", "alpha"], &[]);
+            assert_eq!(result.code, 2, "{bad}: {result:?}");
+            assert!(
+                result.stderr.contains("unsafe module path"),
+                "{bad}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn links_into_the_config_survive_a_swap_and_backup() {
+        let fx = fixture(false);
+        let args = &["apply", "--yes", "alpha"];
+        let link = fx.home.join(".config/shell/each");
+        run(&fx, args, &[("LINK", "1")]).ok();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "reviewed");
+        // A modified deployment forces a second swap onto the same path.
+        write(&fx.home.join(".config/mise/extra"), "local");
+        run(&fx, args, &[("LINK", "1")]).ok();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "reviewed");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            fx.home
+                .join(".config/mise/conf.d/starship/sub/file with spaces")
+        );
+        let backup = fx
+            .home
+            .join(".config")
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.join("extra").is_file())
+            .expect("backup keeps the modified tree");
+        // Restoring a backup by rename keeps the link working.
+        let live = fx.home.join(".config/mise");
+        fs::remove_dir_all(&live).unwrap();
+        fs::rename(backup, &live).unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "reviewed");
+    }
+
+    #[test]
+    fn status_checks_drift_errors_and_records_only_safe_fields_on_change() {
+        let fx = fixture(false);
+        let args = &["status", "--record", "al"];
+        let book = fx.repo.join("docs/machines/alpha.md");
+        write(&book, "# Alpha\n");
+        assert_eq!(run(&fx, args, &[]).code, 1);
+        run(&fx, &["apply", "alpha", "--yes"], &[]).ok();
+        assert!(
+            fs::read_to_string(fx.home.join("mise.log"))
+                .unwrap()
+                .contains("\ninstall\n")
+        );
+        run(&fx, args, &[]).ok();
+        let text = fs::read_to_string(&book).unwrap();
+        assert!(text.starts_with("# Alpha\n"));
+        assert!(text.contains("22.1.0") && text.contains("/tools/node"));
+        assert!(!text.contains("private"));
+        assert_eq!(text.matches("<!-- fleet-setup:begin -->").count(), 1);
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000000);
+        fs::File::options()
+            .write(true)
+            .open(&book)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        run(&fx, args, &[]).ok();
+        assert_eq!(book.metadata().unwrap().modified().unwrap(), stamp);
+        assert_eq!(
+            run(
+                &fx,
+                args,
+                &[
+                    ("MISSING", "1"),
+                    ("BOOTSTRAP", r#"{"files":[{"state":"missing"}]}"#)
+                ]
+            )
+            .code,
+            1
+        );
+        assert_eq!(
+            run(
+                &fx,
+                args,
+                &[(
+                    "SETTINGS",
+                    r#"[{"state":"differs","value":"do not record"}]"#
+                )]
+            )
+            .code,
+            1
+        );
+        assert!(!fs::read_to_string(&book).unwrap().contains("do not record"));
+        assert_eq!(
+            run(&fx, args, &[("MISSING", "1"), ("BOOTSTRAP", "invalid")]).code,
+            2
+        );
+        assert_eq!(run(&fx, args, &[("MISSING", "2")]).code, 2);
+        assert_eq!(run(&fx, args, &[("VERSION", "2026.12.100")]).code, 2);
+        write(&fx.home.join(".config/mise/unexpected"), "tampered");
+        assert_eq!(run(&fx, args, &[]).code, 1);
+        write(&book, "<!-- fleet-setup:begin -->\nmanual notes");
+        assert_eq!(run(&fx, args, &[]).code, 2);
+        assert!(fs::read_to_string(&book).unwrap().ends_with("manual notes"));
+    }
+
+    #[test]
+    fn refuses_extra_configs_links_tree_changes_and_nested_profiles() {
+        let fx = fixture(false);
+        for (var, value) in [
+            ("EXTRA", r#",{"path":"/unexpected.toml"}"#),
+            ("TAMPER", "link"),
+            ("TAMPER", "file"),
+        ] {
+            let result = run(&fx, &["apply", "--yes", "alpha"], &[(var, value)]);
+            assert_eq!(result.code, 2, "{result:?}");
+            assert!(!fx.home.join(".config/mise").exists());
+        }
+        let loadout = fx.home.join("loadout");
+        write(
+            &loadout.join("miserc.toml"),
+            "[env_sets]\ntrial=['full']\nfull=['starship']",
+        );
+        commit_all(&loadout, "nested");
+        pin_loadout(&fx);
+        let result = run(&fx, &["plan", "alpha"], &[]);
+        assert!(result.stderr.contains("one level"), "{result:?}");
+    }
+
+    #[test]
+    fn trial_overrides_the_pin_for_one_host_and_all_stops_at_first_failure() {
+        let fx = fixture(false);
+        let pin = git(&fx.home.join("loadout"), &["rev-parse", "HEAD"]);
+        let path = fx.repo.join("inventory/setup.toml");
+        write(
+            &path,
+            &format!(
+                "{}[trial]\nhost='alpha'\ncommit='{}'",
+                setup_pins(&"0".repeat(40)),
+                pin.trim()
+            ),
+        );
+        run(&fx, &["plan", "alpha"], &[]).ok();
+        pin_loadout(&fx);
+        write(
+            &fx.repo.join("inventory/hosts.toml"),
+            &format!(
+                "{SETUP_HOST}\n[hosts.second]\nos='linux'\nssh_alias='second'\naccounts=['ubuntu']\nsetup={{account='ubuntu',profile='trial',overlay='alphaDev'}}"
+            ),
+        );
+        let failed = run(&fx, &["apply", "--all", "--yes"], &[("INSTALL_EXIT", "1")]);
+        assert_eq!(failed.code, 2);
+        assert!(
+            !fs::read_to_string(fx.home.join("ssh.log"))
+                .unwrap()
+                .contains("second")
+        );
+    }
+
+    #[test]
+    fn windows_command_uses_the_real_powershell_path_and_fixed_verbs() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let fx = fixture(false);
+        write(
+            &fx.repo.join("inventory/hosts.toml"),
+            &SETUP_HOST.replace("linux", "windows"),
+        );
+        script(
+            &fx,
+            "ssh",
+            r#"
+printf '%s\n' "$9" >> "$HOME/commands"
+if [ ! -e "$HOME/probed" ]; then
+    : > "$HOME/probed"
+    echo windows-x64
+else
+    /bin/cat > "$HOME/bundle"
+fi
+"#,
+        );
+        run(&fx, &["plan", "alpha"], &[]).ok();
+        let commands = fs::read_to_string(fx.home.join("commands")).unwrap();
+        assert_eq!(commands.lines().count(), 2);
+        for (command, verb) in commands
+            .lines()
+            .zip(["host-platform", "host-run --mode plan"])
+        {
+            let encoded = command
+                .strip_prefix("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+                .unwrap();
+            let bytes = STANDARD.decode(encoded).unwrap();
+            let script = String::from_utf16(
+                &bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            assert!(
+                script.starts_with("$ProgressPreference='SilentlyContinue';"),
+                "{script}"
+            );
+            assert!(
+                script.contains(&format!(
+                    r#""$env:USERPROFILE\.local\bin\fleet.exe" setup {verb}; exit $LASTEXITCODE"#
+                )),
+                "{script}"
+            );
+            assert!(!script.contains("alphaDev"));
+        }
+        let bundle: serde_json::Value =
+            serde_json::from_slice(&fs::read(fx.home.join("bundle")).unwrap()).unwrap();
+        assert_eq!(
+            bundle["files"]["mise.starship.lock"],
+            STANDARD.encode("wrong platform")
+        );
+    }
+
+    #[test]
+    fn loadout_rejects_unknown_fields_and_git_links() {
+        let fx = fixture(false);
+        let loadout = fx.home.join("loadout");
+        let manifest = loadout.join("loadout.toml");
+        let original = fs::read_to_string(&manifest).unwrap();
+        write(&manifest, &format!("typo=true\n{original}"));
+        commit_all(&loadout, "unknown key");
+        pin_loadout(&fx);
+        assert!(
+            run(&fx, &["plan", "alpha"], &[])
+                .stderr
+                .contains("unknown field")
+        );
+        write(&manifest, &original);
+        symlink("../other", loadout.join("hosts/alphaDev/escape")).unwrap();
+        commit_all(&loadout, "unsafe link");
+        pin_loadout(&fx);
+        assert!(
+            run(&fx, &["plan", "alpha"], &[])
+                .stderr
+                .contains("refusing link")
+        );
+        assert!(!fx.home.join("ssh.log").exists());
+    }
+}
+
+#[test]
+fn check_scopes_route_ports_to_each_host_and_names_both_claimants() {
+    let hosts = r#"
+[hosts.one]
+ts_name = "one"
+ssh_port = 22
+[hosts.one.routes]
+connect = true
+ssh = true
+lan = 3773
+tailscale-https = 443
+reserved = { example-site = 8446 }
+[hosts.two]
+ts_name = "two"
+ssh_port = 22
+[hosts.two.routes]
+connect = true
+ssh = true
+lan = 3773
+tailscale-https = 443
+"#;
+    let fx = Fixture::with_inventory(hosts);
+    fx.git_init();
+    fx.fleet_git(&fx.repo, &["check"]).ok();
+    for (port, reason) in [
+        (8446, "example-site"),
+        (3773, "T3 LAN"),
+        (22, "SSH"),
+        (0, "nonzero"),
+    ] {
+        write(
+            &fx.repo.join("inventory/hosts.toml"),
+            &hosts.replacen("= 443", &format!("= {port}"), 1),
+        );
+        let result = fx.fleet_git(&fx.repo, &["check"]);
+        let error = result.fails();
+        assert!(
+            error.contains("one:") && error.contains(reason) && error.contains("T3 HTTPS"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn check_limits_public_routes_to_one_label_in_the_declared_zone() {
+    for (host, valid) in [
+        ("dev.example.org", true),
+        ("dev.other.org", false),
+        ("dev.badexample.org", false),
+        ("dev.sub.example.org", false),
+        ("-dev.example.org", false),
+        ("dev.example.org/path", false),
+    ] {
+        let fx = Fixture::with_inventory(&format!(
+            r#"
+[hosts.box]
+ts_name="box"
+[hosts.box.routes]
+connect=true
+ssh=false
+lan=3773
+tailscale-https=443
+public-zone="example.org"
+public="{host}"
+"#
+        ));
+        fx.git_init();
+        let result = fx.fleet_git(&fx.repo, &["check"]);
+        if valid {
+            result.ok();
+        } else {
+            assert!(result.fails().contains("invalid public T3 hostname"));
+        }
+    }
+}

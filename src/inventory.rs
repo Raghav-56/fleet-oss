@@ -29,6 +29,8 @@ pub struct HostSpec {
     pub ssh_fragments: Vec<String>,
     /// OS logins that Grants may land in.
     pub accounts: Option<Vec<String>>,
+    pub routes: Option<crate::setup::Routes>,
+    pub setup: Option<crate::setup::Selection>,
 }
 
 #[derive(Debug)]
@@ -112,6 +114,9 @@ impl Inventory {
         let mut aliases = BTreeMap::<&str, Vec<&str>>::new();
         for host in &self.hosts {
             let name = host.name.as_str();
+            if let Some(routes) = &host.spec.routes {
+                problems.extend(routes.problems(host));
+            }
             for fragment in &host.spec.ssh_fragments {
                 let file = fragment_path(root, fragment);
                 if !file.is_file() {

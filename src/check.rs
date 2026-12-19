@@ -28,6 +28,9 @@ pub fn run(root: &Path) -> Result<()> {
     // Loaded after the scan so a broken inventory can't hide a leaked key.
     match Inventory::load(root) {
         Ok(inventory) => {
+            if let Err(err) = crate::setup::Pins::load(root, &inventory) {
+                failures.push(format!("Setup problems: {err:#}"));
+            }
             let problems = inventory.validate(root);
             if !problems.is_empty() {
                 failures.push(format!("Inventory problems:\n  {}", problems.join("\n  ")));

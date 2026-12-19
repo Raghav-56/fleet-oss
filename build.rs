@@ -10,4 +10,5 @@ fn main() {
         .expect("`repository` in Cargo.toml must be a https://github.com/ URL");
     println!("cargo:rustc-env=FLEET_REPO={repo}");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 }
