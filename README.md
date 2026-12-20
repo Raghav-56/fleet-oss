@@ -55,7 +55,7 @@ Now put your machines in:
 
 ### Getting updates
 
-`fleet self-update` installs the latest release from this repo. It needs `gh`, logged in. Your copy does not share history with this repo, so GitHub will not offer to merge later source changes. If you only use release binaries, you can delete `src/`, `tests/`, `build.rs`, `Cargo.toml`, `Cargo.lock` and `.github/`.
+`fleet self-update` installs the latest release from this repo. It needs `gh`, logged in. To also merge later source and doc changes into your copy, follow [docs/following-upstream.md](docs/following-upstream.md). If you only use release binaries, you can delete `src/`, `tests/`, `build.rs`, `Cargo.toml`, `Cargo.lock` and `.github/`.
 
 ## Commands
 
@@ -87,6 +87,7 @@ Now put your machines in:
 ## More
 
 - [docs/model.md](docs/model.md): every field and rule, and what `render` and `audit` print
+- [docs/following-upstream.md](docs/following-upstream.md): how to merge later changes from this repo into your copy, and send fixes back
 - [docs/ssh-troubleshooting.md](docs/ssh-troubleshooting.md): what to check when SSH over Tailscale fails
 - [GLOSSARY.md](GLOSSARY.md): the terms used in the docs and code
 
